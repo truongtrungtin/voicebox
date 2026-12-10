@@ -132,7 +132,7 @@ async def synthesize(ctx: JobContext, db: Session, project: DubProject, line: Du
                      profile_id: str, engine: str, model_size: str | None, language: str, slot: float) -> None:
     """One take for one line, through the shared generation queue."""
     from ...services import history
-    from ...services.generation import run_generation
+    from ...services.generation import DUBDUO_GPU_OOM, run_generation
     from ...services.task_queue import enqueue_generation
     from ...utils.tasks import get_task_manager
 
@@ -164,6 +164,8 @@ async def synthesize(ctx: JobContext, db: Session, project: DubProject, line: Du
             row.take_error = gen.error or "Generation failed"
             await _drop_generation(db, generation_id)
             db.commit()
+            if config.is_dubduo_worker() and row.take_error == DUBDUO_GPU_OOM:
+                raise StageError(DUBDUO_GPU_OOM, code=DUBDUO_GPU_OOM)
             return
         audio_path = config.resolve_storage_path(gen.audio_path)
         audio, sr = await asyncio.to_thread(sf.read, str(audio_path), dtype="float32", always_2d=True)

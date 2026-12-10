@@ -27,6 +27,8 @@ from . import history, profiles
 from ..database import get_db
 from ..utils.tasks import get_task_manager
 
+DUBDUO_GPU_OOM = "GPU_CUDA_OOM"
+
 
 def release_generation_memory(tts_model) -> None:
     """Best-effort post-generation memory cleanup.
@@ -172,12 +174,16 @@ async def run_generation(
         )
         _notify_speak_end(generation_id, status="cancelled")
     except Exception as e:
-        traceback.print_exc()
+        if config.is_dubduo_worker() and is_gpu_out_of_memory(e):
+            error = DUBDUO_GPU_OOM
+        else:
+            traceback.print_exc()
+            error = describe_generation_error(e, engine, model_size)
         await history.update_generation_status(
             generation_id=generation_id,
             status="failed",
             db=bg_db,
-            error=describe_generation_error(e, engine, model_size),
+            error=error,
         )
         _notify_speak_end(generation_id, status="failed")
     else:

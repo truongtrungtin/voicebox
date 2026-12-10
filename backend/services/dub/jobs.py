@@ -18,6 +18,7 @@ import logging
 import time
 import traceback
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -33,6 +34,8 @@ logger = logging.getLogger(__name__)
 ACTIVE_STATUSES = ("queued", "running")
 RESUMABLE_STATUSES = ("interrupted", "failed", "cancelled")
 PROGRESS_WRITE_INTERVAL = 1.0
+MODEL_STAGES = frozenset({"clone", "translate", "shorten", "generate", "autofit"})
+OMNIVOICE_MINIMUM_FREE_MIB = 4096
 
 
 class JobCancelled(Exception):  # noqa: N818 - a signal, not an error
@@ -313,10 +316,49 @@ def running_job_id() -> str | None:
     return _running_job_id
 
 
+async def _finish_thread_call(fn: Callable[[], object]) -> None:
+    """Let a GPU admission or cleanup thread finish before unwinding its lock."""
+    task = asyncio.create_task(asyncio.to_thread(fn))
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+@asynccontextmanager
+async def _dubduo_gpu_job(job_id: str):
+    try:
+        from tools.training_studio_mvp.gpu_execution_v01 import GPUFailure, admission, initialize_window_gate
+    except ImportError:
+        raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
+
+    from ...backends import unload_all_loaded_models
+
+    with ExitStack() as held:
+        def enter():
+            initialize_window_gate()
+            held.enter_context(admission(minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB))
+
+        try:
+            await _finish_thread_call(enter)
+        except GPUFailure as exc:
+            if job_id in _cancel_requested:
+                raise JobCancelled() from None
+            raise StageError(exc.code, code=exc.code) from None
+        try:
+            yield
+        finally:
+            try:
+                await _finish_thread_call(unload_all_loaded_models)
+            except Exception:
+                logger.error("model_unload_failed job_id=%s", job_id)
+                raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
+
+
 async def _run_job(job_id: str) -> None:
     global _running_job_id
     db = next(get_db())
-    unload_models = False
     try:
         job = db.get(DubJob, job_id)
         if job is None or job.status != "queued":
@@ -327,27 +369,32 @@ async def _run_job(job_id: str) -> None:
         db.commit()
         _publish(job)
 
-        steps = list(job.steps or [])
-        unload_models = is_dubduo_worker() and any(
-            split_step(step)[0] in {"clone", "translate", "shorten", "generate", "autofit"}
-            for step in steps
-        )
-        for index, name in enumerate(steps):
-            job = db.get(DubJob, job_id)
-            if name in (job.done_steps or []):
-                continue
-            ctx = JobContext(job, db, index)
-            ctx.check_cancel()
-            job.stage = name
-            job.message = stage_label(name)
-            db.commit()
-            await ctx.progress(0.0, stage_label(name), force=True)
-            await _STAGES[split_step(name)[0]].fn(ctx)
-            db.expire_all()
-            job = db.get(DubJob, job_id)
-            job.done_steps = [*(job.done_steps or []), name]
-            db.commit()
+        worker = is_dubduo_worker()
+        gpu_held = False
+        async with AsyncExitStack() as resources:
+            for index, name in enumerate(job.steps or []):
+                job = db.get(DubJob, job_id)
+                if name in (job.done_steps or []):
+                    continue
+                ctx = JobContext(job, db, index)
+                ctx.check_cancel()
+                job.stage = name
+                job.message = stage_label(name)
+                db.commit()
+                await ctx.progress(0.0, stage_label(name), force=True)
+                stage_name, _ = split_step(name)
+                if worker and not gpu_held and stage_name in MODEL_STAGES:
+                    await resources.enter_async_context(_dubduo_gpu_job(job_id))
+                    gpu_held = True
+                    ctx.check_cancel()
+                await _STAGES[stage_name].fn(ctx)
+                db.expire_all()
+                job = db.get(DubJob, job_id)
+                job.done_steps = [*(job.done_steps or []), name]
+                db.commit()
 
+        if worker and job_id in _cancel_requested:
+            raise JobCancelled()
         job = db.get(DubJob, job_id)
         job.status = "done"
         job.progress = 1.0
@@ -383,13 +430,6 @@ async def _run_job(job_id: str) -> None:
             db.commit()
             _publish(job)
     finally:
-        if unload_models:
-            from ...backends import unload_all_loaded_models
-
-            try:
-                await asyncio.to_thread(unload_all_loaded_models)
-            except Exception:
-                logger.error("model_unload_failed job_id=%s", job_id)
         _cancel_requested.discard(job_id)
         _running_job_id = None
         db.close()
