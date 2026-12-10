@@ -174,7 +174,7 @@ async def run_generation(
         )
         _notify_speak_end(generation_id, status="cancelled")
     except Exception as e:
-        if config.is_dubduo_worker() and is_gpu_out_of_memory(e):
+        if is_dubduo_gpu_out_of_memory(e):
             error = DUBDUO_GPU_OOM
         else:
             traceback.print_exc()
@@ -200,6 +200,10 @@ def is_gpu_out_of_memory(exc: BaseException) -> bool:
         return True
     message = str(exc).lower()
     return "out of memory" in message and ("cuda" in message or "gpu" in message or "mps" in message)
+
+
+def is_dubduo_gpu_out_of_memory(exc: BaseException) -> bool:
+    return config.is_dubduo_worker() and is_gpu_out_of_memory(exc)
 
 
 def describe_generation_error(exc: BaseException, engine: str, model_size: Optional[str]) -> str:

@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from ...config import is_dubduo_worker
 from ...database import DubJob, DubProject, get_db
+from ..generation import DUBDUO_GPU_OOM, is_dubduo_gpu_out_of_memory
 from ..task_queue import create_background_task
 from . import events
 
@@ -327,9 +328,14 @@ async def _finish_thread_call(fn: Callable[[], object]) -> None:
 
 
 @asynccontextmanager
-async def _dubduo_gpu_job(job_id: str):
+async def _dubduo_gpu_job(job_id: str, *, cleanup_only: bool = False):
     try:
-        from tools.training_studio_mvp.gpu_execution_v01 import GPUFailure, admission, initialize_window_gate
+        from tools.training_studio_mvp.gpu_execution_v01 import (
+            GPUFailure,
+            admission,
+            initialize_window_gate,
+            production_gate,
+        )
     except ImportError:
         raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
 
@@ -338,7 +344,8 @@ async def _dubduo_gpu_job(job_id: str):
     with ExitStack() as held:
         def enter():
             initialize_window_gate()
-            held.enter_context(admission(minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB))
+            guard = production_gate() if cleanup_only else admission(minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB)
+            held.enter_context(guard)
 
         try:
             await _finish_thread_call(enter)
@@ -392,6 +399,9 @@ async def _run_job(job_id: str) -> None:
                 job = db.get(DubJob, job_id)
                 job.done_steps = [*(job.done_steps or []), name]
                 db.commit()
+            if worker and not gpu_held and any(split_step(name)[0] in MODEL_STAGES for name in job.done_steps or []):
+                # A retry can resume past all model checkpoints after cleanup failed.
+                await resources.enter_async_context(_dubduo_gpu_job(job_id, cleanup_only=True))
 
         if worker and job_id in _cancel_requested:
             raise JobCancelled()
@@ -417,6 +427,8 @@ async def _run_job(job_id: str) -> None:
         raise
     except Exception as exc:
         db.rollback()
+        if is_dubduo_gpu_out_of_memory(exc):
+            exc = StageError(DUBDUO_GPU_OOM, code=DUBDUO_GPU_OOM)
         if not isinstance(exc, StageError):
             traceback.print_exc()
         job = db.get(DubJob, job_id)

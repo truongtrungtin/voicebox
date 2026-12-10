@@ -1051,6 +1051,7 @@ def unload_all_loaded_models(poll_seconds: float = 0.2) -> list[str]:
     Blocks until idle, so call it off the event loop. Only inspects existing
     instances: constructing a backend resolves its device, which can wait on
     a running accelerator self-test. New model calls wait while it unloads.
+    A DubDuo worker reports a failed sweep after attempting every loaded model.
     """
     # One sweep at a time: a second one would reopen the gate when it finished.
     with _sweep_lock:
@@ -1105,6 +1106,8 @@ def _sweep_when_idle(poll_seconds: float) -> list[str]:
         candidates = [*tts_backends, _tts_backend, _stt_backend, *llm_backends]
 
         unloaded: list[str] = []
+        unload_failed = False
+        strict = is_dubduo_worker()
         seen: set[int] = set()
         for backend in candidates:
             if backend is None or id(backend) in seen:
@@ -1118,7 +1121,12 @@ def _sweep_when_idle(poll_seconds: float) -> list[str]:
                 backend.unload_model()
                 unloaded.append(type(backend).__name__)
             except Exception as exc:
-                logger.warning("Could not unload %s: %s", type(backend).__name__, exc)
+                if strict:
+                    unload_failed = True
+                else:
+                    logger.warning("Could not unload %s: %s", type(backend).__name__, exc)
+        if unload_failed:
+            raise RuntimeError("GPU_UNAVAILABLE")
         return unloaded
     finally:
         with _activity_lock:

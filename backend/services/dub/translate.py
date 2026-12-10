@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from ...database import DubLine, DubLineTranslation, DubProject
 from ...utils.redact import redact_secrets
+from ..generation import is_dubduo_gpu_out_of_memory
 from . import projects, timing
 from .jobs import JobContext, StageError, stage
 
@@ -455,6 +456,8 @@ async def translate_lines(
                 for key in wanted:  # the provider answered; any earlier exception no longer applies
                     line_errors.pop(key, None)
             except Exception as exc:
+                if is_dubduo_gpu_out_of_memory(exc):
+                    raise
                 error = redact_secrets(str(exc) or exc.__class__.__name__)
                 logger.warning("Translation batch failed: %s", error)
                 for key in wanted:
