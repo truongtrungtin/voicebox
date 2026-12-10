@@ -13,12 +13,14 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from ... import config
-from ...database import DubExport, DubJob, DubLine, DubLineTranslation, DubProject, DubSpeaker
+from ...database import DubExport, DubJob, DubLine, DubLineTranslation, DubProject, DubSpeaker, VoiceProfile
 from ...utils import media
 from . import jobs, store
 from .schemas import CONSENT_TEXT, DubLinesPatch, DubOptions, DubProjectCreate, DubProjectPatch
 
 logger = logging.getLogger(__name__)
+
+PROTECTED_LINE_FLAG = "protected"
 
 SPEAKER_COLORS = ["#6366f1", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16"]
 LANGUAGE_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
@@ -33,17 +35,27 @@ class ProjectError(ValueError):
         self.code = code
 
 
-def _clean_languages(codes: list[str]) -> list[str]:
+def _clean_languages(codes: list[str], *, script: bool = False) -> list[str]:
     seen: list[str] = []
     for code in codes:
         code = (code or "").strip()
         if not code:
             continue
+        if (script or config.is_dubduo_worker()) and code not in config.DUBDUO_LANGUAGES:
+            raise ProjectError("The DubDuo worker supports English (en) and Vietnamese (vi).", code="bad_language")
         if not LANGUAGE_CODE.match(code):
             raise ProjectError(f"'{code}' isn't a language code like 'es' or 'pt-BR'.")
         if code not in seen:
             seen.append(code)
     return seen
+
+
+def is_script_project(project: DubProject) -> bool:
+    return "script" in (project.artifacts or {})
+
+
+def is_protected_line(line: DubLine) -> bool:
+    return PROTECTED_LINE_FLAG in (line.flags or ())
 
 
 def _source_kind(path: Path) -> str:
@@ -93,12 +105,14 @@ def create_project(
             "Confirm you have the right to use and clone the voices in this media.",
             code="consent_required",
         )
-    targets = _clean_languages(body.target_languages)
+    script = body.script
+    targets = _clean_languages(body.target_languages, script=script is not None)
     if not targets:
         raise ProjectError("Pick at least one target language.", code="no_targets")
     source_language = body.source_language or None
     if source_language:
-        _clean_languages([source_language])
+        normalized = _clean_languages([source_language], script=script is not None)
+        source_language = normalized[0] if normalized else None
 
     if upload_path is not None:
         src = upload_path
@@ -113,6 +127,18 @@ def create_project(
 
     kind = _source_kind(Path(display_name))
     options = body.options
+    if script is not None:
+        if kind == "subtitles" or body.subtitles is not None:
+            raise ProjectError("A DubDuo script requires audio or video and replaces subtitle input.", code="bad_script")
+        if "vi" not in targets and any(line.translation is not None for line in script.lines):
+            raise ProjectError("Select Vietnamese when the script supplies Vietnamese text.", code="bad_language")
+        source_language = source_language or "en"
+        options = options.model_copy(update={"engine": "omnivoice", "model_size": None, "background": "separate"})
+        profile_ids = {speaker.profile_id for speaker in script.speakers}
+        profile_ids.update(line.voice_profile_id for line in script.lines if line.voice_profile_id)
+        found = {row.id for row in db.query(VoiceProfile.id).filter(VoiceProfile.id.in_(profile_ids))}
+        if found != profile_ids:
+            raise ProjectError("A script voice profile does not exist.", code="profile_not_found")
     if kind == "subtitles" and options.voice == "clone":
         raise ProjectError(
             "A subtitles-only project has no audio to clone. Pick a voice from your library.",
@@ -187,13 +213,25 @@ def create_project(
         params["subtitles"] = {"role": sub.role, "language": sub.language if sub.role == "target" else source_language}
     from . import pipeline
 
-    steps = pipeline.analyze_steps(project, has_subtitles=body.subtitles is not None)
-    if body.auto_generate:
-        target_srt = params.get("subtitles", {}).get("role") == "target"
-        steps += pipeline.dub_steps(targets, translate_first=not target_srt)
     try:
+        if script is not None:
+            from .script import stage_script
+
+            stage_script(project, script, folder)
+        steps = pipeline.analyze_steps(project, has_subtitles=body.subtitles is not None)
+        if body.auto_generate:
+            target_srt = params.get("subtitles", {}).get("role") == "target"
+            steps += pipeline.dub_steps(targets, translate_first=not target_srt)
         db.add(project)
-        db.add(DubSpeaker(project_id=project_id, label="S1", name="Speaker 1", color=SPEAKER_COLORS[0]))
+        if script is None:
+            db.add(DubSpeaker(project_id=project_id, label="S1", name="Speaker 1", color=SPEAKER_COLORS[0]))
+        else:
+            for index, speaker in enumerate(script.speakers):
+                db.add(DubSpeaker(
+                    project_id=project_id, label=speaker.label, name=speaker.name, voice_mode="library",
+                    profile_id=speaker.profile_id, gain_db=speaker.gain_db,
+                    color=SPEAKER_COLORS[index % len(SPEAKER_COLORS)],
+                ))
         job = jobs.add_job(db, project_id, "analyze", steps, params=params)
         db.commit()
     except Exception:
@@ -260,6 +298,7 @@ def replace_lines(db: Session, project: DubProject, rows: list[dict]) -> list[Du
             start=round(float(row["start"]), 3),
             end=round(float(row["end"]), 3),
             speaker_id=row.get("speaker_id") or (speaker.id if speaker else None),
+            voice_profile_id=row.get("voice_profile_id"),
             source_text=str(row.get("text") or "").strip(),
             words=row.get("words"),
             flags=list(row.get("flags") or []),
@@ -509,10 +548,10 @@ def update_project(db: Session, project: DubProject, patch: DubProjectPatch) -> 
         project.name = patch.name.strip() or project.name
     if patch.source_language is not None:
         if patch.source_language:
-            _clean_languages([patch.source_language])
+            _clean_languages([patch.source_language], script=is_script_project(project))
         project.source_language = patch.source_language or None
     if patch.target_languages is not None:
-        targets = _clean_languages(patch.target_languages)
+        targets = _clean_languages(patch.target_languages, script=is_script_project(project))
         if not targets:
             raise ProjectError("Keep at least one target language.", code="no_targets")
         project.target_languages = targets
@@ -556,6 +595,7 @@ def patch_lines(db: Session, project: DubProject, body: DubLinesPatch) -> dict:
     if language is not None and language not in (project.target_languages or []):
         raise ProjectError("Pick one of the project's target languages.", code="language_required")
     by_id = {line.id: line for line in lines_of(db, project.id)}
+    speaker_ids = {speaker.id for speaker in speakers_of(db, project.id)}
     touched: list[DubLine] = []
     deleted: list[str] = []
     for edit in body.edits:
@@ -569,6 +609,17 @@ def patch_lines(db: Session, project: DubProject, body: DubLinesPatch) -> dict:
             db.delete(line)
             deleted.append(line.id)
             continue
+        old_voice = line.speaker_id, line.voice_profile_id
+        if "speaker_id" in edit.model_fields_set:
+            if edit.speaker_id not in speaker_ids:
+                raise ProjectError("The speaker is not in this project.", code="speaker_not_found")
+            line.speaker_id = edit.speaker_id
+        if "voice_profile_id" in edit.model_fields_set:
+            if edit.voice_profile_id and db.get(VoiceProfile, edit.voice_profile_id) is None:
+                raise ProjectError("The voice profile does not exist.", code="profile_not_found")
+            line.voice_profile_id = edit.voice_profile_id
+        if old_voice != (line.speaker_id, line.voice_profile_id):
+            db.query(DubLineTranslation).filter_by(line_id=line.id).update({"take_fingerprint": None})
         if edit.source_text is not None:
             line.source_text = edit.source_text.strip()
         if edit.start is not None:

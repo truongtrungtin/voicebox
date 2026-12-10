@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from ...utils import media
-from . import store
+from . import projects, store
 from .jobs import JobContext, StageError, stage
 
 ANALYSIS_RATE = 16000
@@ -41,6 +41,8 @@ async def run_prepare(ctx: JobContext) -> None:
     fp = await asyncio.to_thread(store.file_fingerprint, src)
     if project.source_fingerprint and project.source_fingerprint != fp:
         # A relinked file that differs: everything derived from the old one is void.
+        if projects.is_script_project(project):
+            raise StageError("The DubDuo source changed after staging.", code="fingerprint_mismatch")
         project.artifacts = {}
     project.source_fingerprint = fp
     project.media_info = info.to_dict()

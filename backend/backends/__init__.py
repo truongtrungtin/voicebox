@@ -18,7 +18,7 @@ import inspect
 import logging
 import time
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Protocol, Optional, Tuple, List
 from typing_extensions import runtime_checkable
@@ -27,6 +27,7 @@ import numpy as np
 DEFAULT_LLM_MAX_TOKENS = 512
 DEFAULT_LLM_TEMPERATURE = 0.7
 
+from ..config import DUBDUO_LANGUAGES, is_dubduo_worker
 from ..utils.platform_detect import get_backend_type, is_intel_mac
 from ..utils.transcript import TimedTranscript
 
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 LANGUAGE_CODE_TO_NAME = {
     "zh": "chinese",
     "en": "english",
+    "vi": "vietnamese",
     "ja": "japanese",
     "ko": "korean",
     "de": "german",
@@ -726,26 +728,27 @@ def _get_qwen_llm_configs() -> list[ModelConfig]:
 
 def get_all_model_configs() -> list[ModelConfig]:
     """Return the full list of model configs (TTS + STT + LLM)."""
-    return (
-        _get_qwen_model_configs()
-        + _get_qwen_custom_voice_configs()
-        + _get_qwen_voice_design_configs()
-        + _get_non_qwen_tts_configs()
-        + _get_experimental_tts_configs()
-        + _get_whisper_configs()
-        + _get_qwen_llm_configs()
-    )
+    return get_tts_model_configs() + _get_whisper_configs() + _get_qwen_llm_configs()
 
 
 def get_tts_model_configs() -> list[ModelConfig]:
     """Return only TTS model configs."""
-    return (
+    configs = (
         _get_qwen_model_configs()
         + _get_qwen_custom_voice_configs()
         + _get_qwen_voice_design_configs()
         + _get_non_qwen_tts_configs()
         + _get_experimental_tts_configs()
     )
+    if not is_dubduo_worker():
+        return configs
+    return [
+        replace(config, languages=languages)
+        for config in configs
+        if (languages := [
+            code for code in DUBDUO_LANGUAGES if code in config.languages or config.engine == "omnivoice"
+        ])
+    ]
 
 
 def get_llm_model_configs() -> list[ModelConfig]:

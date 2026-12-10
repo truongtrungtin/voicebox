@@ -154,8 +154,10 @@ def force_offline_if_cached(is_cached: bool, model_label: str = ""):
                     try:
                         import transformers.utils.hub as tf_hub
 
-                        prev_tf = tf_hub._is_offline_mode
-                        tf_hub._is_offline_mode = True
+                        # Transformers 5 reads the Hub flag directly.
+                        if hasattr(tf_hub, "_is_offline_mode"):
+                            prev_tf = tf_hub._is_offline_mode
+                            tf_hub._is_offline_mode = True
                     except ImportError:
                         prev_tf = None
 

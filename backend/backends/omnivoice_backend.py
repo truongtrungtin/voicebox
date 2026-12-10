@@ -31,10 +31,12 @@ import gc
 import logging
 import sys
 import threading
+from pathlib import Path
 from typing import Any, Optional, Tuple
 
 import numpy as np
 
+from ..config import is_dubduo_worker
 from .base import (
     combine_voice_prompts as _combine_voice_prompts,
     empty_device_cache,
@@ -48,11 +50,22 @@ from ..utils.cache import cache_voice_prompt, get_cache_key, get_cached_voice_pr
 logger = logging.getLogger(__name__)
 
 OMNIVOICE_HF_REPO = "k2-fsa/OmniVoice"
+DUBDUO_MODEL_REVISION = "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1"
 
-# OmniVoice speaks ISO 639-3. Most of Voicebox's two-letter codes are valid
-# 639-3 codes too and pass straight through; Arabic is the exception, because
-# OmniVoice enumerates the individual varieties rather than the "ar"
-# macrolanguage. "arb" is Modern Standard Arabic.
+
+def _dubduo_model_snapshot() -> Path | None:
+    from huggingface_hub import try_to_load_from_cache
+
+    weights = try_to_load_from_cache(OMNIVOICE_HF_REPO, "model.safetensors", revision=DUBDUO_MODEL_REVISION)
+    if not isinstance(weights, str):
+        return None
+    snapshot = Path(weights).parent
+    if not (snapshot / "audio_tokenizer" / "model.safetensors").is_file():
+        return None
+    return snapshot
+
+# OmniVoice accepts its own language IDs, including "vi" for Vietnamese.
+# Arabic is the exception here: "arb" selects Modern Standard Arabic.
 LANGUAGE_CODE_OVERRIDES = {"ar": "arb"}
 
 # Output sample rate, from the audio tokenizer's feature extractor. Read off
@@ -156,6 +169,8 @@ class OmniVoiceBackend:
         return OMNIVOICE_HF_REPO
 
     def _is_model_cached(self, model_size: str = "default") -> bool:
+        if is_dubduo_worker():
+            return _dubduo_model_snapshot() is not None
         return is_model_cached(OMNIVOICE_HF_REPO)
 
     async def load_model(self, model_size: str = "default") -> None:
@@ -172,7 +187,15 @@ class OmniVoiceBackend:
 
     def _load_model_sync(self) -> None:
         model_name = "omnivoice"
-        is_cached = self._is_model_cached()
+        if is_dubduo_worker():
+            snapshot = _dubduo_model_snapshot()
+            if snapshot is None:
+                raise RuntimeError("The pinned DubDuo OmniVoice snapshot is missing.")
+            model_source = str(snapshot)
+            is_cached = True
+        else:
+            model_source = OMNIVOICE_HF_REPO
+            is_cached = self._is_model_cached()
         # Re-resolve per load: the GPU self-test or device preference may have changed.
         self._device = None
 
@@ -200,7 +223,7 @@ class OmniVoiceBackend:
             logger.info("Loading OmniVoice on %s (%s)...", device, dtype)
 
             model = OmniVoice.from_pretrained(
-                OMNIVOICE_HF_REPO,
+                model_source,
                 device_map=device,
                 dtype=dtype,
             )

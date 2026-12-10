@@ -5,7 +5,7 @@ from __future__ import annotations
 from ...database import DubProject
 
 # Importing the stage modules registers their stages with the job runner.
-from . import export, generate, mix, prepare, separate, transcribe, translate, voice  # noqa: F401
+from . import export, generate, mix, prepare, script, separate, transcribe, translate, voice  # noqa: F401
 
 
 def analyze_steps(project: DubProject, has_subtitles: bool = False) -> list[str]:
@@ -13,6 +13,8 @@ def analyze_steps(project: DubProject, has_subtitles: bool = False) -> list[str]
 
     Subtitles, when given, replace transcription: their cues become the lines.
     """
+    if "script" in (project.artifacts or {}):
+        return ["prepare", "script"]
     if project.source_kind == "subtitles":
         return ["subtitles"]
     if has_subtitles:

@@ -2,10 +2,11 @@
 Pydantic models for request/response validation.
 """
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Any, Literal, Optional, List
 from datetime import datetime
 
+from .config import DUBDUO_LANGUAGES, is_dubduo_worker
 from .utils.transcript import TranscriptSegment
 from .utils.capture_chords import (
     default_push_to_talk_chord,
@@ -15,13 +16,19 @@ from .utils.capture_chords import (
 GenerationSource = Literal["mcp", "rest", "manual", "import", "personality_speak", "dub"]
 
 
+def _validate_worker_language(language: str) -> str:
+    if is_dubduo_worker() and language not in DUBDUO_LANGUAGES:
+        raise ValueError("The DubDuo worker supports English (en) and Vietnamese (vi).")
+    return language
+
+
 class VoiceProfileCreate(BaseModel):
     """Request model for creating a voice profile."""
 
     name: str = Field(..., min_length=1, max_length=100)
     description: Optional[str] = Field(None, max_length=500)
     language: str = Field(
-        default="en", pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sv|sw|tr)$"
+        default="en", pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sv|sw|tr|vi)$"
     )
     voice_type: Optional[str] = Field(default="cloned", pattern="^(cloned|preset|designed)$")
     preset_engine: Optional[str] = Field(None, max_length=50)
@@ -30,6 +37,8 @@ class VoiceProfileCreate(BaseModel):
     default_engine: Optional[str] = Field(None, max_length=50)
     default_model_size: Optional[str] = Field(None, max_length=20)
     personality: Optional[str] = Field(None, max_length=2000)
+
+    _check_language = field_validator("language")(_validate_worker_language)
 
 
 class VoiceProfileResponse(BaseModel):
@@ -94,7 +103,7 @@ class GenerationRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=50000)
     language: str = Field(
         default="en",
-        pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sl|sv|sw|tr)$",
+        pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sl|sv|sw|tr|vi)$",
     )
     seed: Optional[int] = Field(None, ge=0)
     model_size: Optional[str] = Field(default="1.7B", pattern="^(1\\.7B|0\\.6B|1B|3B)$")
@@ -121,6 +130,8 @@ class GenerationRequest(BaseModel):
     effects_chain: Optional[List["EffectConfig"]] = Field(
         None, description="Effects chain to apply after generation (overrides profile default)"
     )
+
+    _check_language = field_validator("language")(_validate_worker_language)
 
 
 class GenerationResponse(BaseModel):
@@ -198,7 +209,7 @@ class HistoryListResponse(BaseModel):
 class TranscriptionRequest(BaseModel):
     """Request model for audio transcription."""
 
-    language: Optional[str] = Field(None, pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sv|sw|tr)$")
+    language: Optional[str] = Field(None, pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sv|sw|tr|vi)$")
     model: Optional[str] = Field(None, pattern="^(base|small|medium|large|turbo)$")
 
 
@@ -276,7 +287,7 @@ class CaptureRetranscribeRequest(BaseModel):
     """Request to re-run STT on a capture's audio with a different model."""
 
     model: Optional[str] = Field(None, pattern="^(base|small|medium|large|turbo)$")
-    language: Optional[str] = Field(None, pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sv|sw|tr)$")
+    language: Optional[str] = Field(None, pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sv|sw|tr|vi)$")
 
 
 class CaptureSettingsResponse(BaseModel):
@@ -434,7 +445,7 @@ class SpeakRequest(BaseModel):
     )
     language: Optional[str] = Field(
         None,
-        pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sv|sw|tr)$",
+        pattern="^(zh|en|ja|ko|de|fr|ru|pt|es|it|he|ar|da|el|fi|hi|ms|nl|no|pl|sv|sw|tr|vi)$",
     )
 
 

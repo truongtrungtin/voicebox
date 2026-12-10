@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 BackgroundMode = Literal["separate", "voice_only", "voice_over"]
 VoiceMode = Literal["clone", "library"]
@@ -60,6 +60,53 @@ class SubtitleImport(SubtitleInput):
     preview: bool = False
 
 
+class DubScriptSpeaker(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    name: str = Field(min_length=1, max_length=80)
+    profile_id: str = Field(min_length=1)
+    gain_db: float = Field(0.0, ge=-24, le=24)
+
+
+class DubScriptLine(BaseModel):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(gt=0, allow_inf_nan=False)
+    speaker: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    voice_profile_id: str | None = Field(None, min_length=1)
+    translation: str | None = Field(None, min_length=1)
+    protected: bool = False
+
+    @model_validator(mode="after")
+    def validate_line(self) -> DubScriptLine:
+        if round(self.end, 3) <= round(self.start, 3):
+            raise ValueError("A script line must end after it starts at millisecond precision.")
+        if not self.text.strip() or (self.translation is not None and not self.translation.strip()):
+            raise ValueError("Script text must contain non-whitespace characters.")
+        if self.protected and self.translation is None:
+            raise ValueError("A protected line requires Vietnamese text.")
+        return self
+
+
+class DubScriptStems(BaseModel):
+    vocals: str = Field(min_length=1)
+    background: str = Field(min_length=1)
+
+
+class DubScript(BaseModel):
+    speakers: list[DubScriptSpeaker] = Field(min_length=1)
+    lines: list[DubScriptLine] = Field(min_length=1)
+    stems: DubScriptStems
+
+    @model_validator(mode="after")
+    def validate_speakers(self) -> DubScript:
+        labels = {speaker.label for speaker in self.speakers}
+        if len(labels) != len(self.speakers):
+            raise ValueError("Script speaker labels must be unique.")
+        if any(line.speaker not in labels for line in self.lines):
+            raise ValueError("Every script line must name a script speaker.")
+        return self
+
+
 class DubProjectCreate(BaseModel):
     """JSON body for POST /dub/projects when the source is a local path."""
 
@@ -70,6 +117,7 @@ class DubProjectCreate(BaseModel):
     options: DubOptions = Field(default_factory=DubOptions)
     copy_source: bool = False
     subtitles: SubtitleInput | None = None
+    script: DubScript | None = None
     # For a subtitles-only source: whether the file is in the source or a target language.
     subtitles_role: Literal["source", "target"] = "source"
     consent: bool = False
@@ -98,6 +146,8 @@ class DubLineEdit(BaseModel):
 
     id: str
     source_text: str | None = None
+    speaker_id: str | None = Field(None, min_length=1)
+    voice_profile_id: str | None = Field(None, min_length=1)
     translation: str | None = None
     start: float | None = Field(None, ge=0, allow_inf_nan=False)
     end: float | None = Field(None, ge=0, allow_inf_nan=False)

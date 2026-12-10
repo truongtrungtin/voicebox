@@ -21,6 +21,12 @@ if _custom_models_dir:
 # Default data directory (used in development)
 _data_dir = Path("data").resolve()
 
+DUBDUO_LANGUAGES = ("en", "vi")
+
+
+def is_dubduo_worker() -> bool:
+    return os.environ.get("VOICEBOX_DUBDUO_WORKER") == "1"
+
 
 def _path_relative_to_any_data_dir(path: Path) -> Path | None:
     """Extract the path within a data dir from an absolute or relative path."""

@@ -527,7 +527,7 @@ def lines_to_translate(db: Session, project: DubProject, language: str, line_ids
     translations = projects.translations_of(db, project.id, language)
     chosen = []
     for line in lines:
-        if not line.source_text.strip():
+        if projects.is_protected_line(line) or not line.source_text.strip():
             continue
         if line_ids is not None:
             if line.id in line_ids and not line.locked:
@@ -564,7 +564,8 @@ async def run_shorten(ctx: JobContext) -> None:
     translations = projects.translations_of(ctx.db, project.id, language)
     lines = [
         line for line in projects.lines_of(ctx.db, project.id)
-        if line.id in wanted and not line.locked and translations.get(line.id) and translations[line.id].text
+        if line.id in wanted and not line.locked and not projects.is_protected_line(line)
+        and translations.get(line.id) and translations[line.id].text
     ]
     if lines:
         result = await translate_lines(ctx, ctx.db, project, language, lines, shorten=True)

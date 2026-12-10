@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
+from ...config import is_dubduo_worker
 from ...database import DubJob, DubProject, get_db
 from ..task_queue import create_background_task
 from . import events
@@ -176,6 +177,9 @@ def job_payload(job: DubJob) -> dict:
 
 def _publish(job: DubJob) -> None:
     payload = job_payload(job)
+    if is_dubduo_worker():
+        for key in ("message", "error", "params", "result"):
+            payload.pop(key)
     for key in ("created_at", "started_at", "finished_at"):
         value = payload[key]
         payload[key] = value.isoformat() if value else None
@@ -312,6 +316,7 @@ def running_job_id() -> str | None:
 async def _run_job(job_id: str) -> None:
     global _running_job_id
     db = next(get_db())
+    unload_models = False
     try:
         job = db.get(DubJob, job_id)
         if job is None or job.status != "queued":
@@ -323,6 +328,10 @@ async def _run_job(job_id: str) -> None:
         _publish(job)
 
         steps = list(job.steps or [])
+        unload_models = is_dubduo_worker() and any(
+            split_step(step)[0] in {"clone", "translate", "shorten", "generate", "autofit"}
+            for step in steps
+        )
         for index, name in enumerate(steps):
             job = db.get(DubJob, job_id)
             if name in (job.done_steps or []):
@@ -374,6 +383,13 @@ async def _run_job(job_id: str) -> None:
             db.commit()
             _publish(job)
     finally:
+        if unload_models:
+            from ...backends import unload_all_loaded_models
+
+            try:
+                await asyncio.to_thread(unload_all_loaded_models)
+            except Exception:
+                logger.error("model_unload_failed job_id=%s", job_id)
         _cancel_requested.discard(job_id)
         _running_job_id = None
         db.close()

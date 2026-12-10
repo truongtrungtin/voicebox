@@ -38,6 +38,8 @@ def _engine_for(db: Session, project: DubProject, profile_id: str, language: str
     from .. import profiles as profiles_service
 
     options = projects.options_of(project)
+    if projects.is_script_project(project):
+        return "omnivoice", None
     profile = db.get(VoiceProfile, profile_id)
     if profile is not None and profile.voice_type in ("preset", "designed"):
         engine = profiles_service.default_engine_for_profile(profile)
@@ -146,7 +148,9 @@ async def synthesize(ctx: JobContext, db: Session, project: DubProject, line: Du
         row.take_status = "queued"
         row.take_error = None
         db.commit()
-        get_task_manager().start_generation(task_id=generation_id, profile_id=profile_id, text=row.text)
+        get_task_manager().start_generation(
+            task_id=generation_id, profile_id=profile_id, text="" if config.is_dubduo_worker() else row.text,
+        )
         enqueue_generation(
             generation_id,
             run_generation(
@@ -356,7 +360,7 @@ async def run_autofit(ctx: JobContext) -> None:
             line for line in projects.lines_of(ctx.db, project.id)
             if (row := translations.get(line.id)) is not None
             and row.fit_status == "overflow" and not row.allow_overlap and not line.locked
-            and row.shorten_attempts < MAX_FIT_ROUNDS
+            and not projects.is_protected_line(line) and row.shorten_attempts < MAX_FIT_ROUNDS
         ]
         if not lines:
             break
