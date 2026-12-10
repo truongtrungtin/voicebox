@@ -14,6 +14,7 @@ missed events can poll ``GET /dub/jobs/{id}``.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import time
 import traceback
@@ -21,6 +22,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 
 from sqlalchemy.orm import Session
 
@@ -317,14 +319,74 @@ def running_job_id() -> str | None:
     return _running_job_id
 
 
-async def _finish_thread_call(fn: Callable[[], object]) -> None:
+async def _finish_thread_call(fn: Callable[[], object]):
     """Let a GPU admission or cleanup thread finish before unwinding its lock."""
     task = asyncio.create_task(asyncio.to_thread(fn))
     try:
-        await asyncio.shield(task)
+        return await asyncio.shield(task)
     except asyncio.CancelledError:
         await asyncio.gather(task, return_exceptions=True)
         raise
+
+
+def _initialized_cuda():
+    """``torch.cuda`` once this process has a CUDA context, else None: measuring must not create one."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    return torch.cuda if torch.cuda.is_initialized() else None
+
+
+def _mib(value: int) -> int:
+    return round(value / (1024 * 1024))
+
+
+def _device_used_mib(cuda) -> int:
+    free, total = cuda.mem_get_info()
+    return _mib(total - free)
+
+
+def _reset_peak_gpu_memory() -> None:
+    cuda = _initialized_cuda()
+    if cuda is not None:
+        cuda.reset_peak_memory_stats()
+
+
+def _release_gpu_memory(job_id: str, models_unloaded: int) -> None:
+    """Return the allocator's cached blocks to the device once the job's models are gone.
+
+    Unloading drops the weights, but the caching allocator keeps every freed
+    block reserved, and cuBLAS keeps its workspaces, until they are emptied.
+    Only the CUDA context stays. Logs the job's load and release in MiB.
+    """
+    cuda = _initialized_cuda()
+    if cuda is None:
+        logger.info("dubduo_gpu_release job_id=%s models_unloaded=%d cuda_initialized=0", job_id, models_unloaded)
+        return
+    cuda.synchronize()
+    peak_reserved = _mib(cuda.max_memory_reserved())
+    reserved_before = _mib(cuda.memory_reserved())
+    device_used_before = _device_used_mib(cuda)
+    gc.collect()
+    import torch
+
+    clear_cublas_workspaces = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+    if clear_cublas_workspaces is not None:
+        clear_cublas_workspaces()
+    cuda.empty_cache()
+    logger.info(
+        "dubduo_gpu_release job_id=%s models_unloaded=%d peak_reserved_mib=%d reserved_before_mib=%d "
+        "reserved_after_mib=%d allocated_after_mib=%d device_used_before_mib=%d device_used_after_mib=%d",
+        job_id,
+        models_unloaded,
+        peak_reserved,
+        reserved_before,
+        _mib(cuda.memory_reserved()),
+        _mib(cuda.memory_allocated()),
+        device_used_before,
+        _device_used_mib(cuda),
+    )
 
 
 @asynccontextmanager
@@ -346,6 +408,7 @@ async def _dubduo_gpu_job(job_id: str, *, cleanup_only: bool = False):
             initialize_window_gate()
             guard = production_gate() if cleanup_only else admission(minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB)
             held.enter_context(guard)
+            _reset_peak_gpu_memory()
 
         try:
             await _finish_thread_call(enter)
@@ -357,9 +420,14 @@ async def _dubduo_gpu_job(job_id: str, *, cleanup_only: bool = False):
             yield
         finally:
             try:
-                await _finish_thread_call(unload_all_loaded_models)
+                unloaded = await _finish_thread_call(unload_all_loaded_models)
             except Exception:
                 logger.error("model_unload_failed job_id=%s", job_id)
+                raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
+            try:
+                await _finish_thread_call(partial(_release_gpu_memory, job_id, len(unloaded or ())))
+            except Exception:
+                logger.error("gpu_memory_release_failed job_id=%s", job_id)
                 raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
 
 

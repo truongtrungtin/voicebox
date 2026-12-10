@@ -118,23 +118,27 @@ def _clear_codec_layer_cache() -> None:
     the engine strands ~0.8 GB of codec weights on the device.
 
     Upstream bug, vendored verbatim from transformers rather than patched, so
-    a re-sync does not silently drop the fix. Clearing here costs one recompute
-    on the next load.
+    a re-sync does not silently drop the fix. transformers >= 5.3 ships the
+    same code, and then omnivoice uses that copy and the vendored module is
+    never imported (#378), so both are cleared. Clearing here costs one
+    recompute on the next load.
     """
-    module = sys.modules.get(
-        "backend.vendor.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer"
-    )
-    if module is None:
-        return
+    for name in _CODEC_MODULES:
+        module = sys.modules.get(name)
+        cached_method = getattr(
+            getattr(module, "HiggsAudioV2TokenizerPreTrainedModel", None),
+            "_get_conv1d_layers",
+            None,
+        )
+        cache_clear = getattr(cached_method, "cache_clear", None)
+        if cache_clear is not None:
+            cache_clear()
 
-    cached_method = getattr(
-        getattr(module, "HiggsAudioV2TokenizerPreTrainedModel", None),
-        "_get_conv1d_layers",
-        None,
-    )
-    cache_clear = getattr(cached_method, "cache_clear", None)
-    if cache_clear is not None:
-        cache_clear()
+
+_CODEC_MODULES = (
+    "backend.vendor.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer",
+    "transformers.models.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer",
+)
 
 
 class OmniVoiceBackend:
