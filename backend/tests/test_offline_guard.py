@@ -23,7 +23,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from huggingface_hub.utils import _http as hub_http  # noqa: E402
+
 from utils.hf_offline_patch import force_offline_if_cached  # noqa: E402
+
+needs_legacy_hub_adapter = pytest.mark.skipif(
+    not hasattr(hub_http, "OfflineAdapter"),
+    reason="Hub 2 uses a dynamic HTTPX request hook instead of a cached requests OfflineAdapter.",
+)
 
 
 def _nest_opposite_modes_in_subprocess(queue):
@@ -67,10 +74,10 @@ def test_mutates_cached_huggingface_hub_constant():
 
 
 def test_mutates_cached_transformers_constant():
-    original = _tf_hub()._is_offline_mode
+    original = _tf_hub().is_offline_mode()
     with force_offline_if_cached(True, "t"):
-        assert _tf_hub()._is_offline_mode is True
-    assert original == _tf_hub()._is_offline_mode
+        assert _tf_hub().is_offline_mode() is True
+    assert original == _tf_hub().is_offline_mode()
 
 
 def test_sets_env_variable():
@@ -210,6 +217,7 @@ def test_nesting_opposite_mode_on_same_thread_raises_instead_of_deadlocking():
     assert exc_type == "RuntimeError", (kind, exc_type, exc_msg)
 
 
+@needs_legacy_hub_adapter
 def test_offline_session_does_not_leak_after_exit():
     """Per-thread cached HF sessions must be cleared when exiting offline mode."""
     from huggingface_hub.utils._http import OfflineAdapter, get_session
@@ -224,6 +232,7 @@ def test_offline_session_does_not_leak_after_exit():
         assert not isinstance(online_session.adapters.get("http://"), OfflineAdapter)
 
 
+@needs_legacy_hub_adapter
 def test_online_session_does_not_leak_into_offline_window():
     """Pre-existing online sessions must be cleared when entering offline mode."""
     from huggingface_hub.utils._http import OfflineAdapter, get_session

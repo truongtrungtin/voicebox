@@ -17,14 +17,30 @@ globally; run serially, not under ``pytest-xdist`` with per-worker isolation.
 import sys
 import time
 import threading
+from dataclasses import is_dataclass
 
 import pytest
 import torch
 from torch import nn
+from transformers import Qwen3Config
+from transformers.configuration_utils import PretrainedConfig
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 import backend.utils.transformers5_compat as compat
 from backend.vendor import _compat
+
+needs_config_adapter = pytest.mark.skipif(
+    is_dataclass(PretrainedConfig),
+    reason="Transformers 5 provides native dataclass config initialization, so the 4.x adapter is unused.",
+)
+needs_special_tokens_hook = pytest.mark.skipif(
+    not hasattr(PreTrainedTokenizerBase, "_set_model_specific_special_tokens"),
+    reason="This Transformers build has no tokenizer hook to restore.",
+)
+needs_legacy_rope = pytest.mark.skipif(
+    not hasattr(Qwen3Config(), "rope_theta"),
+    reason="Transformers 5 consumes rope_parameters directly, without the legacy rope_theta field.",
+)
 
 
 # ── conv1d_output_length ──────────────────────────────────────────────
@@ -89,22 +105,26 @@ class _SampleConfig(_compat.PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
+@needs_config_adapter
 def test_annotated_defaults_are_applied():
     config = _SampleConfig()
     assert config.plain_field == 7
     assert config.nested is None
 
 
+@needs_config_adapter
 def test_kwargs_override_defaults():
     config = _SampleConfig(plain_field=42)
     assert config.plain_field == 42
 
 
+@needs_config_adapter
 def test_post_init_runs():
     config = _SampleConfig(nested={"a": 1})
     assert config.nested == {"a": 1, "promoted": True}
 
 
+@needs_config_adapter
 def test_mutable_defaults_are_not_shared_between_instances():
     class _ListConfig(_compat.PreTrainedConfig):
         model_type = "list_compat_config"
@@ -115,6 +135,7 @@ def test_mutable_defaults_are_not_shared_between_instances():
     assert second.items == []
 
 
+@needs_config_adapter
 def test_leftover_kwargs_reach_pretrained_config():
     config = _SampleConfig(plain_field=1, output_hidden_states=True)
     assert config.output_hidden_states is True
@@ -212,25 +233,28 @@ def test_patch_is_idempotent(restore_special_tokens_hook):
     assert compat.patch_extra_special_tokens() is False
 
 
-def test_teardown_leaves_no_stub_behind(restore_special_tokens_hook):
-    """The fixture must not leak the double into the rest of the session.
+# Transformers 4 inherits the hook from SpecialTokensMixin. Transformers 5
+# can define it directly. Fixture cleanup must restore both the original
+# callable and whether the attribute was owned by PreTrainedTokenizerBase.
+_special_tokens_hook = getattr(PreTrainedTokenizerBase, "_set_model_specific_special_tokens", None)
+_special_tokens_hook_owned = "_set_model_specific_special_tokens" in PreTrainedTokenizerBase.__dict__
 
-    Regression: the original teardown only restored when a previous value had
-    been shadowed. ``_set_model_specific_special_tokens`` lives on
-    ``SpecialTokensMixin``, so ``PreTrainedTokenizerBase`` never owns it and the
-    stub survived every test that used this fixture.
-    """
-    assert "_set_model_specific_special_tokens" not in PreTrainedTokenizerBase.__dict__
+
+@needs_special_tokens_hook
+def test_teardown_leaves_no_stub_behind(restore_special_tokens_hook):
+    assert PreTrainedTokenizerBase._set_model_specific_special_tokens is _special_tokens_hook
+    assert ("_set_model_specific_special_tokens" in PreTrainedTokenizerBase.__dict__) == _special_tokens_hook_owned
 
     PreTrainedTokenizerBase._set_model_specific_special_tokens = lambda self, tokens: None
-    compat.patch_extra_special_tokens()
-    assert "_set_model_specific_special_tokens" in PreTrainedTokenizerBase.__dict__
+    assert compat.patch_extra_special_tokens()
+    assert PreTrainedTokenizerBase._set_model_specific_special_tokens is not _special_tokens_hook
 
 
+@needs_special_tokens_hook
 def test_inherited_method_is_reachable_after_teardown():
-    """Runs after the fixture above has torn down; the real method must be back."""
-    assert "_set_model_specific_special_tokens" not in PreTrainedTokenizerBase.__dict__
-    assert callable(PreTrainedTokenizerBase._set_model_specific_special_tokens)
+    """The fixture restores the original method after the previous test."""
+    assert ("_set_model_specific_special_tokens" in PreTrainedTokenizerBase.__dict__) == _special_tokens_hook_owned
+    assert PreTrainedTokenizerBase._set_model_specific_special_tokens is _special_tokens_hook
 
 
 @pytest.mark.parametrize(
@@ -376,6 +400,7 @@ def restore_pretrained_config_init():
     PretrainedConfig.__init__ = saved
 
 
+@needs_legacy_rope
 def test_patch_rope_parameters_promotes_theta_for_qwen3_rotary(
     restore_pretrained_config_init,
 ):
@@ -408,6 +433,7 @@ def test_patch_rope_parameters_promotes_theta_for_qwen3_rotary(
     assert torch.allclose(rotary.inv_freq, expected.inv_freq)
 
 
+@needs_legacy_rope
 def test_patch_rope_parameters_promotes_non_default_rope_scaling(
     restore_pretrained_config_init,
 ):
@@ -425,6 +451,7 @@ def test_patch_rope_parameters_promotes_non_default_rope_scaling(
     assert cfg.rope_scaling == {"rope_type": "linear", "factor": 2.0}
 
 
+@needs_legacy_rope
 def test_apply_checkpoint_rope_theta_recomputes_stale_rotary_inv_freq():
     from types import SimpleNamespace
 

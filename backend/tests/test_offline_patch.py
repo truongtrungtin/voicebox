@@ -24,6 +24,12 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase  # noqa
 import utils.hf_offline_patch as hf_offline_patch  # noqa: E402
 
 
+needs_mistral_hook = pytest.mark.skipif(
+    not hasattr(PreTrainedTokenizerBase, "_patch_mistral_regex"),
+    reason="Transformers 5 removed the tokenizer hook these compatibility tests exercise.",
+)
+
+
 @pytest.fixture(autouse=True)
 def restore_mistral_regex():
     """Snapshot the current ``_patch_mistral_regex`` and restore after each test."""
@@ -42,6 +48,7 @@ def _apply_patch():
     hf_offline_patch.patch_transformers_mistral_regex()
 
 
+@needs_mistral_hook
 def test_suppresses_offline_mode_is_enabled(monkeypatch):
     _apply_patch()
 
@@ -59,6 +66,7 @@ def test_suppresses_offline_mode_is_enabled(monkeypatch):
     assert result is sentinel
 
 
+@needs_mistral_hook
 def test_suppresses_connection_errors(monkeypatch):
     _apply_patch()
 
@@ -76,6 +84,7 @@ def test_suppresses_connection_errors(monkeypatch):
     assert result is sentinel
 
 
+@needs_mistral_hook
 def test_passthrough_on_success(monkeypatch):
     """When model_info returns non-Mistral tags the original falls through and returns the tokenizer unchanged."""
     _apply_patch()
@@ -94,6 +103,7 @@ def test_passthrough_on_success(monkeypatch):
     assert result is sentinel
 
 
+@needs_mistral_hook
 def test_idempotent():
     _apply_patch()
     first = PreTrainedTokenizerBase._patch_mistral_regex

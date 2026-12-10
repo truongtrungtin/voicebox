@@ -36,14 +36,14 @@ def _tf_hub():
 
 def test_cached_model_load_forces_offline_mode():
     original_hf = _hf_const().HF_HUB_OFFLINE
-    original_tf = _tf_hub()._is_offline_mode
+    original_tf = _tf_hub().is_offline_mode()
 
     with model_load_progress("test-model", is_cached=True):
         assert _hf_const().HF_HUB_OFFLINE is True
-        assert _tf_hub()._is_offline_mode is True
+        assert _tf_hub().is_offline_mode() is True
 
     assert original_hf == _hf_const().HF_HUB_OFFLINE
-    assert original_tf == _tf_hub()._is_offline_mode
+    assert original_tf == _tf_hub().is_offline_mode()
 
 
 def test_uncached_model_load_does_not_force_offline_mode():
