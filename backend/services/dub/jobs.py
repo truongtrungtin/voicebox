@@ -14,7 +14,6 @@ missed events can poll ``GET /dub/jobs/{id}``.
 from __future__ import annotations
 
 import asyncio
-import gc
 import logging
 import time
 import traceback
@@ -28,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from ...config import is_dubduo_worker
 from ...database import DubJob, DubProject, get_db
+from ...utils import cuda_memory
 from ..generation import DUBDUO_GPU_OOM, is_dubduo_gpu_out_of_memory
 from ..task_queue import create_background_task
 from . import events
@@ -319,7 +319,7 @@ def running_job_id() -> str | None:
     return _running_job_id
 
 
-async def _finish_thread_call(fn: Callable[[], object]):
+async def _finish_thread_call[T](fn: Callable[[], T]) -> T:
     """Let a GPU admission or cleanup thread finish before unwinding its lock."""
     task = asyncio.create_task(asyncio.to_thread(fn))
     try:
@@ -329,63 +329,25 @@ async def _finish_thread_call(fn: Callable[[], object]):
         raise
 
 
-def _initialized_cuda():
-    """``torch.cuda`` once this process has a CUDA context, else None: measuring must not create one."""
-    try:
-        import torch
-    except ImportError:
-        return None
-    return torch.cuda if torch.cuda.is_initialized() else None
-
-
-def _mib(value: int) -> int:
-    return round(value / (1024 * 1024))
-
-
-def _device_used_mib(cuda) -> int:
-    free, total = cuda.mem_get_info()
-    return _mib(total - free)
-
-
-def _reset_peak_gpu_memory() -> None:
-    cuda = _initialized_cuda()
-    if cuda is not None:
-        cuda.reset_peak_memory_stats()
-
-
 def _release_gpu_memory(job_id: str, models_unloaded: int) -> None:
-    """Return the allocator's cached blocks to the device once the job's models are gone.
+    """Empty the allocator cache once no model call runs, and log the job's load and release in MiB."""
+    from ...backends import run_when_models_idle
 
-    Unloading drops the weights, but the caching allocator keeps every freed
-    block reserved, and cuBLAS keeps its workspaces, until they are emptied.
-    Only the CUDA context stays. Logs the job's load and release in MiB.
-    """
-    cuda = _initialized_cuda()
-    if cuda is None:
+    numbers = run_when_models_idle(cuda_memory.release)
+    if numbers is None:
         logger.info("dubduo_gpu_release job_id=%s models_unloaded=%d cuda_initialized=0", job_id, models_unloaded)
         return
-    cuda.synchronize()
-    peak_reserved = _mib(cuda.max_memory_reserved())
-    reserved_before = _mib(cuda.memory_reserved())
-    device_used_before = _device_used_mib(cuda)
-    gc.collect()
-    import torch
-
-    clear_cublas_workspaces = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
-    if clear_cublas_workspaces is not None:
-        clear_cublas_workspaces()
-    cuda.empty_cache()
     logger.info(
         "dubduo_gpu_release job_id=%s models_unloaded=%d peak_reserved_mib=%d reserved_before_mib=%d "
         "reserved_after_mib=%d allocated_after_mib=%d device_used_before_mib=%d device_used_after_mib=%d",
         job_id,
         models_unloaded,
-        peak_reserved,
-        reserved_before,
-        _mib(cuda.memory_reserved()),
-        _mib(cuda.memory_allocated()),
-        device_used_before,
-        _device_used_mib(cuda),
+        numbers["peak_reserved_mib"],
+        numbers["reserved_before_mib"],
+        numbers["reserved_after_mib"],
+        numbers["allocated_after_mib"],
+        numbers["device_used_before_mib"],
+        numbers["device_used_after_mib"],
     )
 
 
@@ -408,7 +370,7 @@ async def _dubduo_gpu_job(job_id: str, *, cleanup_only: bool = False):
             initialize_window_gate()
             guard = production_gate() if cleanup_only else admission(minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB)
             held.enter_context(guard)
-            _reset_peak_gpu_memory()
+            cuda_memory.reset_peak()
 
         try:
             await _finish_thread_call(enter)
@@ -419,15 +381,20 @@ async def _dubduo_gpu_job(job_id: str, *, cleanup_only: bool = False):
         try:
             yield
         finally:
+            # Release even after a failed sweep: the models that did unload left their blocks reserved.
+            failed = False
+            unloaded: list[str] = []
             try:
                 unloaded = await _finish_thread_call(unload_all_loaded_models)
             except Exception:
                 logger.error("model_unload_failed job_id=%s", job_id)
-                raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
+                failed = True
             try:
-                await _finish_thread_call(partial(_release_gpu_memory, job_id, len(unloaded or ())))
+                await _finish_thread_call(partial(_release_gpu_memory, job_id, len(unloaded)))
             except Exception:
-                logger.error("gpu_memory_release_failed job_id=%s", job_id)
+                logger.exception("gpu_memory_release_failed job_id=%s", job_id)
+                failed = True
+            if failed:
                 raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
 
 

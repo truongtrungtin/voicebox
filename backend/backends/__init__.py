@@ -13,6 +13,7 @@ and a model config registry that eliminates per-engine dispatch maps.
 from ..utils import hf_offline_patch  # noqa: F401
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import logging
@@ -1058,6 +1059,16 @@ def unload_all_loaded_models(poll_seconds: float = 0.2) -> list[str]:
         return _sweep_when_idle(poll_seconds)
 
 
+def run_when_models_idle(fn, poll_seconds: float = 0.2):
+    """Run ``fn`` once no model call is running, holding new model calls until it returns.
+
+    For device-wide cleanup after a sweep (emptying allocator caches) that must
+    not race a model call. Blocks, so call it off the event loop.
+    """
+    with _sweep_lock, _models_idle(poll_seconds):
+        return fn()
+
+
 def unload_when_idle(backend, poll_seconds: float = 0.2, timeout: float = 10.0) -> bool:
     """Unload one backend once its own calls finish; new calls to it wait meanwhile.
 
@@ -1087,18 +1098,27 @@ def unload_when_idle(backend, poll_seconds: float = 0.2, timeout: float = 10.0) 
             _unloading.discard(key)
 
 
-def _sweep_when_idle(poll_seconds: float) -> list[str]:
+@contextlib.contextmanager
+def _models_idle(poll_seconds: float):
+    """Wait until no model call is running, then hold new ones until the block ends."""
     global _sweeping
-    from ..utils.cache import clear_voice_prompt_memory_cache
-
     while True:
         with _activity_lock:
             if _active_calls == 0:
                 _sweeping = True
                 break
         time.sleep(poll_seconds)
-
     try:
+        yield
+    finally:
+        with _activity_lock:
+            _sweeping = False
+
+
+def _sweep_when_idle(poll_seconds: float) -> list[str]:
+    from ..utils.cache import clear_voice_prompt_memory_cache
+
+    with _models_idle(poll_seconds):
         with _tts_backends_lock:
             tts_backends = list(_tts_backends.values())
         with _llm_backends_lock:
@@ -1128,9 +1148,6 @@ def _sweep_when_idle(poll_seconds: float) -> list[str]:
         if unload_failed:
             raise RuntimeError("GPU_UNAVAILABLE")
         return unloaded
-    finally:
-        with _activity_lock:
-            _sweeping = False
 
 
 def check_model_loaded(config: ModelConfig) -> bool:

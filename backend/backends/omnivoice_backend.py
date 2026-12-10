@@ -78,6 +78,12 @@ NUM_DIFFUSION_STEPS = 32
 
 _VOICE_CLONE_PROMPT_FORMAT_VERSION = 1
 
+# The Higgs codec module, vendored or shipped by transformers >= 5.3 (#378).
+_CODEC_MODULES = (
+    "backend.vendor.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer",
+    "transformers.models.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer",
+)
+
 
 def _apply_checkpoint_rope_theta(model: Any) -> bool:
     """Recompute rotary frequencies if ``rope_theta`` missed ``rope_parameters``.
@@ -134,11 +140,6 @@ def _clear_codec_layer_cache() -> None:
         if cache_clear is not None:
             cache_clear()
 
-
-_CODEC_MODULES = (
-    "backend.vendor.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer",
-    "transformers.models.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer",
-)
 
 
 class OmniVoiceBackend:
