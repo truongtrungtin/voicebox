@@ -197,9 +197,6 @@ def test_omnivoice_unload_releases_the_codec_the_installed_transformers_caches()
     The worker then never imports the vendored copy, so clearing only the vendored
     cache leaves every loaded codec pinned on the device for the life of the process.
     """
-    from backend.utils.transformers5_compat import install
-
-    install()
     codec_module = pytest.importorskip("transformers.models.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer")
     from backend.backends.omnivoice_backend import OmniVoiceBackend
 
