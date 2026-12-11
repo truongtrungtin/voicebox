@@ -258,7 +258,8 @@ def _add_analyze_job(db: Session, project: DubProject, params: dict, *, has_subt
 
 
 def start_project(db: Session, project: DubProject, *, auto_generate: bool) -> DubJob:
-    """Queue the analyze job of a script project created with ``start`` false.
+    """Add the analyze job of a script project created with ``start`` false; hand the
+    returned job to :func:`jobs.enqueue` afterwards, as :func:`create_project`'s.
 
     A project has one analyze job: one that already has it, from its creation or an
     earlier start, is refused, so a start whose answer was lost is never run twice.
@@ -268,7 +269,6 @@ def start_project(db: Session, project: DubProject, *, auto_generate: bool) -> D
     job = _add_analyze_job(db, project, {"auto_generate": bool(auto_generate)})
     db.commit()
     db.refresh(job)
-    jobs.enqueue(job)
     return job
 
 

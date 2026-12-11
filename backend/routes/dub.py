@@ -273,6 +273,7 @@ async def start_project(project_id: str, body: StartRequest, db: Session = Depen
         job = projects.start_project(db, project, auto_generate=body.auto_generate)
     except ProjectError as exc:
         _raise(exc)
+    jobs.enqueue(job)
     return jobs.job_payload(job)
 
 

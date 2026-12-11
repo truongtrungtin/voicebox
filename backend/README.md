@@ -135,7 +135,8 @@ A dub project holds one source file, its lines, and a translation and take per t
 | Method | Path | Body | Returns |
 |--------|------|------|---------|
 | `GET` | `/dub/capabilities` | none | What dubbing can do here: ffmpeg, speech recognition, background separation, speaker detection (not yet), registered stages |
-| `POST` | `/dub/projects` | JSON `{"path", "target_languages", "consent": true, "source_language"?, "options"?, "copy_source"?, "auto_generate"?}`, or multipart `file` + `payload` (the same JSON without `path`; uploads up to 8 GB, subtitles up to 5 MB) | `{"project", "job"}`; the job is the analysis. `consent` must be true |
+| `POST` | `/dub/projects` | JSON `{"path", "target_languages", "consent": true, "source_language"?, "options"?, "copy_source"?, "auto_generate"?, "script"?, "start"?}`, or multipart `file` + `payload` (the same JSON without `path`; uploads up to 8 GB, subtitles up to 5 MB) | `{"project", "job"}`; the job is the analysis. `consent` must be true. A DubDuo `script` sent with `"start": false` queues nothing (`job` is null) until `/start` |
+| `POST` | `/dub/projects/{id}/start` | `{"auto_generate"?}` | The job: the analysis of a project created with `"start": false`, with the dub steps after it when `auto_generate`. 409 `already_started` when the project already has its analysis job |
 | `GET` | `/dub/projects` | none | `{"projects": [...]}`, newest first |
 | `GET` `PATCH` `DELETE` | `/dub/projects/{id}` | PATCH: `name`, `source_language`, `target_languages`, `options`, `glossary`, or `source_path` to relink a moved source (must be the same file) | The project with languages, speakers, recent jobs and warnings |
 | `GET` `PATCH` | `/dub/projects/{id}/lines` | PATCH: `{"language"?, "edits": [{"id", "source_text"?, "translation"?, "start"?, "end"?, "locked"?, "direction"?, ...}]}` | Lines with their translation, take and fit state, and issues |
