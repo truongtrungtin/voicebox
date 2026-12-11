@@ -55,30 +55,20 @@ DUBDUO_MODEL_REVISION = "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1"
 
 def _dubduo_model_snapshot() -> Path | None:
     """The pinned snapshot when DubDuo counts OmniVoice as installed (GH #391): both pipelines
-    apply DubDuo's rule to the one shared library, so they never disagree."""
+    apply DubDuo's rule to the one shared library, so they never disagree. Without DubDuo's
+    checkout, or with another pin, the worker says "not installed" rather than guess."""
     from huggingface_hub import constants
 
     try:
         from tools.training_studio_mvp import model_library_v1 as library
     except ImportError:
-        library = None
-    if library is not None:
-        model = library.OMNIVOICE
-        if (model.repo_id, model.revision) == (OMNIVOICE_HF_REPO, DUBDUO_MODEL_REVISION):
-            return library.installed(model, legacy_hub=Path(constants.HF_HUB_CACHE))
-    return _hf_cache_snapshot()
-
-
-def _hf_cache_snapshot() -> Path | None:
-    from huggingface_hub import try_to_load_from_cache
-
-    weights = try_to_load_from_cache(OMNIVOICE_HF_REPO, "model.safetensors", revision=DUBDUO_MODEL_REVISION)
-    if not isinstance(weights, str):
+        logger.warning("OmniVoice unavailable: the DubDuo checkout is not importable (PYTHONPATH)")
         return None
-    snapshot = Path(weights).parent
-    if not (snapshot / "audio_tokenizer" / "model.safetensors").is_file():
+    model = library.OMNIVOICE
+    if (model.repo_id, model.revision) != (OMNIVOICE_HF_REPO, DUBDUO_MODEL_REVISION):
+        logger.warning("OmniVoice unavailable: DubDuo pins %s@%s", model.repo_id, model.revision)
         return None
-    return snapshot
+    return library.installed(model, legacy_hub=Path(constants.HF_HUB_CACHE))
 
 # OmniVoice accepts its own language IDs, including "vi" for Vietnamese.
 # Arabic is the exception here: "arb" selects Modern Standard Arabic.
