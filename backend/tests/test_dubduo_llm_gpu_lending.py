@@ -171,3 +171,26 @@ def test_the_relay_is_never_asked_while_omnivoice_could_not_be_released(
     assert (job["status"], job["stage"], job["error_code"]) == ("failed", "autofit", "GPU_UNAVAILABLE"), job
     assert llm.prompts == []
     assert device.ooms == []
+
+
+def test_a_resume_after_the_gpu_came_back_voices_the_shortened_line(
+    client, script_body, device, monkeypatch  # noqa: F811
+):
+    llm = RelayLLM(device, releases=False)
+    monkeypatch.setattr(backends, "get_llm_backend", lambda: llm)
+    project, analysis = create_script(client, script_body)
+    assert analysis["status"] == "done", analysis
+    job = generate_job(client, project)
+    assert (job["status"], job["error_code"]) == ("failed", "GPU_VRAM_WAIT_EXHAUSTED"), job
+    # The failed wait left the line's take current: the mix never drops it as stale.
+    assert vi_lines(client, project)[1]["translation"]["take_state"] == "ready"
+
+    device.resident.discard("llm")  # The GPU is back.
+    llm.releases = True
+    assert client.post(f"/dub/jobs/{job['id']}/resume").status_code == 200
+    resumed = wait_job(client, job["id"], timeout=30)
+
+    assert (resumed["status"], resumed["error_code"]) == ("done", None), resumed
+    draft = vi_lines(client, project)[1]["translation"]
+    assert (draft["text"], draft["take_state"]) == (SHORT, "ready")
+    assert device.ooms == []
