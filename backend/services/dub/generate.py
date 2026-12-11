@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from ... import config
 from ...database import DubLine, DubLineTranslation, DubProject, DubSpeaker, Generation as DBGeneration
 from . import fit, projects, store, timing, voice
-from .jobs import JobContext, StageError, reclaim_gpu, stage
+from .jobs import GPUStageError, JobContext, StageError, reclaim_gpu, stage
 
 logger = logging.getLogger(__name__)
 
@@ -371,15 +371,19 @@ async def run_autofit(ctx: JobContext) -> None:
         await ctx.progress(round_number / MAX_FIT_ROUNDS, f"Shortening {len(lines)} long line(s)")
         try:
             await translate.translate_lines(ctx, ctx.db, project, language, lines, shorten=True)
+        except GPUStageError:  # DubDuo #399: the GPU could not be lent; the job stops.
+            raise
         except StageError as exc:
-            if exc.code.startswith("GPU_"):  # DubDuo #399: the GPU could not be lent; the job stops.
-                raise
             projects.add_warning(project, "autofit_unavailable", f"Couldn't shorten long lines automatically: {exc}")
             ctx.db.commit()
             break
+        rows = [projects.translation_for(ctx.db, line, language) for line in lines]
+        if any(row.suggestion and len(row.suggestion) < len(row.text) for row in rows):
+            # DubDuo #399: the GPU comes back before any text changes, so a wait that fails
+            # leaves every take current and a resume shortens the line again.
+            await reclaim_gpu(ctx.job_id)
         shortened = []
-        for line in lines:
-            row = projects.translation_for(ctx.db, line, language)
+        for line, row in zip(lines, rows, strict=True):
             row.shorten_attempts += 1
             if row.suggestion and len(row.suggestion) < len(row.text):
                 row.text = row.suggestion

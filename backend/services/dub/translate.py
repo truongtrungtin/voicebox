@@ -31,7 +31,7 @@ from ...database import DubLine, DubLineTranslation, DubProject
 from ...utils.redact import redact_secrets
 from ..generation import is_dubduo_gpu_out_of_memory
 from . import projects, timing
-from .jobs import JobContext, StageError, stage
+from .jobs import JobContext, StageError, lend_gpu, stage
 
 logger = logging.getLogger(__name__)
 
@@ -417,8 +417,6 @@ async def translate_lines(
     if ordered and origin == "llm" and ctx is not None and is_dubduo_worker():
         # DubDuo #399: the endpoint is DubDuo's relay, whose LLM runs on this GPU. Every batch
         # of this call runs with the worker's models unloaded; the next take admits them again.
-        from .jobs import lend_gpu
-
         await lend_gpu(ctx.job_id)
     done = failed = skipped = 0
     errors: list[str] = []

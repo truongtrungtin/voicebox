@@ -18,10 +18,11 @@ import logging
 import time
 import traceback
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from contextlib import AbstractContextManager, AsyncExitStack, ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from types import ModuleType
 
 from sqlalchemy.orm import Session
 
@@ -353,12 +354,64 @@ def _release_gpu_memory(job_id: str, models_unloaded: int) -> None:
     )
 
 
-def _gpu_module():
+class GPUStageError(StageError):
+    """The job's GPU could not be admitted, lent or released: the job stops with ``code``."""
+
+    def __init__(self, code: str):
+        super().__init__(code, code=code)
+
+
+def _gpu_module() -> ModuleType:
     try:
         from tools.training_studio_mvp import gpu_execution_v01
     except ImportError:
-        raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
+        raise GPUStageError("GPU_UNAVAILABLE") from None
     return gpu_execution_v01
+
+
+async def _admit(job_id: str, guard: Callable[[], AbstractContextManager], held: ExitStack | None = None) -> None:
+    """Enter ``guard`` off the event loop (kept in ``held`` when given, else left at once).
+    A GPU that is not admitted stops the job with the admission's code."""
+    gpu = _gpu_module()
+
+    def enter() -> None:
+        gpu.initialize_window_gate()
+        with ExitStack() as stack:
+            stack.enter_context(guard())
+            if held is not None:
+                held.enter_context(stack.pop_all())
+
+    try:
+        await _finish_thread_call(enter)
+    except gpu.GPUFailure as exc:
+        if job_id in _cancel_requested:
+            raise JobCancelled() from None
+        raise GPUStageError(exc.code) from None
+
+
+async def _release_models(job_id: str) -> int:
+    """Unload every loaded model and empty the allocator cache; the number unloaded.
+
+    The cache is emptied even after a failed sweep: the models that did unload left their
+    blocks reserved. Any failure is GPU_UNAVAILABLE, raised once both steps were tried.
+    """
+    from ...backends import unload_all_loaded_models
+
+    failed = False
+    unloaded: list[str] = []
+    try:
+        unloaded = await _finish_thread_call(unload_all_loaded_models)
+    except Exception:
+        logger.error("model_unload_failed job_id=%s", job_id)
+        failed = True
+    try:
+        await _finish_thread_call(partial(_release_gpu_memory, job_id, len(unloaded)))
+    except Exception:
+        logger.exception("gpu_memory_release_failed job_id=%s", job_id)
+        failed = True
+    if failed:
+        raise GPUStageError("GPU_UNAVAILABLE")
+    return len(unloaded)
 
 
 async def lend_gpu(job_id: str) -> None:
@@ -371,16 +424,9 @@ async def lend_gpu(job_id: str) -> None:
     GPU again first (``reclaim_gpu``); the job keeps its window gate hold throughout. A sweep
     that fails is GPU_UNAVAILABLE and the relay is not asked.
     """
-    from ...backends import unload_all_loaded_models
-
-    try:
-        unloaded = await _finish_thread_call(unload_all_loaded_models)
-        await _finish_thread_call(partial(_release_gpu_memory, job_id, len(unloaded)))
-    except Exception:
-        logger.error("dubduo_gpu_lend_failed job_id=%s", job_id)
-        raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
+    unloaded = await _release_models(job_id)
     _gpu_lent.add(job_id)
-    logger.info("dubduo_gpu_lend job_id=%s models_unloaded=%d", job_id, len(unloaded))
+    logger.info("dubduo_gpu_lend job_id=%s models_unloaded=%d", job_id, unloaded)
 
 
 async def reclaim_gpu(job_id: str) -> None:
@@ -391,66 +437,22 @@ async def reclaim_gpu(job_id: str) -> None:
     if job_id not in _gpu_lent:
         return
     gpu = _gpu_module()
-
-    def wait():
-        with gpu.admission(minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB):
-            pass
-
-    try:
-        await _finish_thread_call(wait)
-    except gpu.GPUFailure as exc:
-        if job_id in _cancel_requested:
-            raise JobCancelled() from None
-        raise StageError(exc.code, code=exc.code) from None
+    await _admit(job_id, partial(gpu.admission, minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB))
     _gpu_lent.discard(job_id)
     logger.info("dubduo_gpu_reclaim job_id=%s", job_id)
 
 
 @asynccontextmanager
 async def _dubduo_gpu_job(job_id: str, *, cleanup_only: bool = False):
-    try:
-        from tools.training_studio_mvp.gpu_execution_v01 import (
-            GPUFailure,
-            admission,
-            initialize_window_gate,
-            production_gate,
-        )
-    except ImportError:
-        raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
-
-    from ...backends import unload_all_loaded_models
-
+    gpu = _gpu_module()
+    guard = gpu.production_gate if cleanup_only else partial(gpu.admission, minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB)
     with ExitStack() as held:
-        def enter():
-            initialize_window_gate()
-            guard = production_gate() if cleanup_only else admission(minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB)
-            held.enter_context(guard)
-            cuda_memory.reset_peak()
-
-        try:
-            await _finish_thread_call(enter)
-        except GPUFailure as exc:
-            if job_id in _cancel_requested:
-                raise JobCancelled() from None
-            raise StageError(exc.code, code=exc.code) from None
+        await _admit(job_id, guard, held)
+        await _finish_thread_call(cuda_memory.reset_peak)
         try:
             yield
         finally:
-            # Release even after a failed sweep: the models that did unload left their blocks reserved.
-            failed = False
-            unloaded: list[str] = []
-            try:
-                unloaded = await _finish_thread_call(unload_all_loaded_models)
-            except Exception:
-                logger.error("model_unload_failed job_id=%s", job_id)
-                failed = True
-            try:
-                await _finish_thread_call(partial(_release_gpu_memory, job_id, len(unloaded)))
-            except Exception:
-                logger.exception("gpu_memory_release_failed job_id=%s", job_id)
-                failed = True
-            if failed:
-                raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
+            await _release_models(job_id)
 
 
 async def _run_job(job_id: str) -> None:
