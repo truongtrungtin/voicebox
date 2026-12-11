@@ -93,12 +93,14 @@ def create_project(
     *,
     upload_name: str | None = None,
     upload_path: Path | None = None,
-) -> tuple[DubProject, DubJob]:
+) -> tuple[DubProject, DubJob | None]:
     """Create a project from a local path or an already-saved upload, with its analyze job.
 
     Blocking (it may copy the source), so call it off the event loop. The
     project, its speaker and the job are committed together; hand the returned
     job to :func:`jobs.enqueue` afterwards. Models only run once the job does.
+    A DubDuo script created with ``start`` false gets no job (``None``): it waits
+    for :func:`start_project`.
     """
     if not body.consent:
         raise ProjectError(
@@ -106,6 +108,8 @@ def create_project(
             code="consent_required",
         )
     script = body.script
+    if not body.start and script is None:
+        raise ProjectError("Only a DubDuo script can wait to be started.", code="start_requires_script")
     targets = _clean_languages(body.target_languages, script=script is not None)
     if not targets:
         raise ProjectError("Pick at least one target language.", code="no_targets")
@@ -211,17 +215,11 @@ def create_project(
     elif body.subtitles is not None:
         sub = body.subtitles
         params["subtitles"] = {"role": sub.role, "language": sub.language if sub.role == "target" else source_language}
-    from . import pipeline
-
     try:
         if script is not None:
             from .script import stage_script
 
             stage_script(project, script, folder)
-        steps = pipeline.analyze_steps(project, has_subtitles=body.subtitles is not None)
-        if body.auto_generate:
-            target_srt = params.get("subtitles", {}).get("role") == "target"
-            steps += pipeline.dub_steps(targets, translate_first=not target_srt)
         db.add(project)
         if script is None:
             db.add(DubSpeaker(project_id=project_id, label="S1", name="Speaker 1", color=SPEAKER_COLORS[0]))
@@ -232,15 +230,46 @@ def create_project(
                     profile_id=speaker.profile_id, gain_db=speaker.gain_db,
                     color=SPEAKER_COLORS[index % len(SPEAKER_COLORS)],
                 ))
-        job = jobs.add_job(db, project_id, "analyze", steps, params=params)
+        job = None
+        if body.start:
+            target_srt = params.get("subtitles", {}).get("role") == "target"
+            job = _add_analyze_job(db, project, params, has_subtitles=body.subtitles is not None,
+                                   translate_first=not target_srt)
         db.commit()
     except Exception:
         db.rollback()
         shutil.rmtree(folder, ignore_errors=True)
         raise
     db.refresh(project)
-    db.refresh(job)
+    if job is not None:
+        db.refresh(job)
     return project, job
+
+
+def _add_analyze_job(db: Session, project: DubProject, params: dict, *, has_subtitles: bool = False,
+                     translate_first: bool = True) -> DubJob:
+    """The project's analyze job, with the dub steps of every target language when ``auto_generate``."""
+    from . import pipeline
+
+    steps = pipeline.analyze_steps(project, has_subtitles=has_subtitles)
+    if params["auto_generate"]:
+        steps += pipeline.dub_steps(project.target_languages or [], translate_first=translate_first)
+    return jobs.add_job(db, project.id, "analyze", steps, params=params)
+
+
+def start_project(db: Session, project: DubProject, *, auto_generate: bool) -> DubJob:
+    """Queue the analyze job of a script project created with ``start`` false.
+
+    A project has one analyze job: one that already has it, from its creation or an
+    earlier start, is refused, so a start whose answer was lost is never run twice.
+    """
+    if db.query(DubJob.id).filter(DubJob.project_id == project.id, DubJob.kind == "analyze").first():
+        raise ProjectError("The project has already been started.", status=409, code="already_started")
+    job = _add_analyze_job(db, project, {"auto_generate": bool(auto_generate)})
+    db.commit()
+    db.refresh(job)
+    jobs.enqueue(job)
+    return job
 
 
 def speakers_of(db: Session, project_id: str) -> list[DubSpeaker]:

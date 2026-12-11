@@ -35,6 +35,7 @@ from ..services.dub.schemas import (
     SaveVoiceRequest,
     ShortenRequest,
     SpeakerPatch,
+    StartRequest,
     SubtitleImport,
     TranslateRequest,
 )
@@ -212,7 +213,8 @@ async def _save_upload(request: Request) -> tuple[DubProjectCreate, str, Path]:
     return body, name, path
 
 
-def _create_in_worker(body: DubProjectCreate, upload_name: str | None, upload_path: Path | None) -> tuple[dict, DubJob]:
+def _create_in_worker(body: DubProjectCreate, upload_name: str | None,
+                      upload_path: Path | None) -> tuple[dict, DubJob | None]:
     """Run the blocking create (it may copy media) with its own session, off the event loop."""
     db = db_session.SessionLocal()
     try:
@@ -223,10 +225,11 @@ def _create_in_worker(body: DubProjectCreate, upload_name: str | None, upload_pa
 
 
 async def create_and_enqueue(body: DubProjectCreate, upload_name: str | None = None,
-                             upload_path: Path | None = None) -> tuple[dict, DubJob]:
-    """Create a project off the loop, then hand its analyze job to the worker."""
+                             upload_path: Path | None = None) -> tuple[dict, DubJob | None]:
+    """Create a project off the loop, then hand its analyze job (if it has one yet) to the worker."""
     payload, job = await asyncio.to_thread(_create_in_worker, body, upload_name, upload_path)
-    jobs.enqueue(job)
+    if job is not None:
+        jobs.enqueue(job)
     return payload, job
 
 
@@ -235,7 +238,9 @@ async def create_project(request: Request):
     """Create a project from a local ``path`` (JSON body) or an upload (multipart).
 
     Multipart sends the file as ``file`` and the same JSON fields as a
-    ``payload`` form field. Creating a project starts analysis.
+    ``payload`` form field. Creating a project starts analysis, unless a DubDuo
+    script is sent with ``start`` false: then ``job`` is null until
+    ``POST /dub/projects/{id}/start``.
     """
     content_type = request.headers.get("content-type", "")
     upload_path: Path | None = None
@@ -255,7 +260,20 @@ async def create_project(request: Request):
     finally:
         if upload_path is not None and upload_path.exists():
             upload_path.unlink(missing_ok=True)
-    return {"project": payload, "job": jobs.job_payload(job)}
+    return {"project": payload, "job": None if job is None else jobs.job_payload(job)}
+
+
+@router.post("/projects/{project_id}/start", response_model=DubJobResponse)
+async def start_project(project_id: str, body: StartRequest, db: Session = Depends(get_db)):
+    """Start a project created with ``start`` false: its analyze job (prepare, script), with the
+    dub steps after it when ``auto_generate``. Returns the job; ``409 already_started`` if the
+    project already has one."""
+    project = _project_or_404(db, project_id)
+    try:
+        job = projects.start_project(db, project, auto_generate=body.auto_generate)
+    except ProjectError as exc:
+        _raise(exc)
+    return jobs.job_payload(job)
 
 
 @router.get("/projects")

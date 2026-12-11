@@ -122,6 +122,15 @@ class DubProjectCreate(BaseModel):
     subtitles_role: Literal["source", "target"] = "source"
     consent: bool = False
     auto_generate: bool = False
+    # False: make the project and queue nothing until POST /dub/projects/{id}/start (a DubDuo
+    # script only), so the caller can set the project up (its glossary) before any step runs.
+    start: bool = True
+
+
+class StartRequest(BaseModel):
+    """POST /dub/projects/{id}/start: the analyze job, with the dub steps when ``auto_generate``."""
+
+    auto_generate: bool = False
 
 
 class DubProjectPatch(BaseModel):
