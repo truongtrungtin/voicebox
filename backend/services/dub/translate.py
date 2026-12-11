@@ -26,6 +26,7 @@ import unicodedata
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
+from ...config import is_dubduo_worker
 from ...database import DubLine, DubLineTranslation, DubProject
 from ...utils.redact import redact_secrets
 from ..generation import is_dubduo_gpu_out_of_memory
@@ -413,6 +414,12 @@ async def translate_lines(
 
     ordered = sorted(lines, key=lambda line: index_of[line.id])
     batches = [ordered[i:i + BATCH_SIZE] for i in range(0, len(ordered), BATCH_SIZE)]
+    if ordered and origin == "llm" and ctx is not None and is_dubduo_worker():
+        # DubDuo #399: the endpoint is DubDuo's relay, whose LLM runs on this GPU. Every batch
+        # of this call runs with the worker's models unloaded; the next take admits them again.
+        from .jobs import lend_gpu
+
+        await lend_gpu(ctx.job_id)
     done = failed = skipped = 0
     errors: list[str] = []
     for number, batch in enumerate(batches):

@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from ... import config
 from ...database import DubLine, DubLineTranslation, DubProject, DubSpeaker, Generation as DBGeneration
 from . import fit, projects, store, timing, voice
-from .jobs import JobContext, StageError, stage
+from .jobs import JobContext, StageError, reclaim_gpu, stage
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +240,8 @@ async def generate_lines(ctx: JobContext, db: Session, project: DubProject, lang
     speakers = {s.id: s for s in projects.speakers_of(db, project.id)}
     slot_by_id = timing.slots(projects.lines_of(db, project.id))
     made = 0
+    if lines:
+        await reclaim_gpu(ctx.job_id)  # DubDuo #399: after a relay LLM call, before OmniVoice loads.
     for index, line in enumerate(lines):
         ctx.check_cancel()
         ctx.params["_progress"] = {"fraction": index / max(len(lines), 1)}
@@ -370,6 +372,8 @@ async def run_autofit(ctx: JobContext) -> None:
         try:
             await translate.translate_lines(ctx, ctx.db, project, language, lines, shorten=True)
         except StageError as exc:
+            if exc.code.startswith("GPU_"):  # DubDuo #399: the GPU could not be lent; the job stops.
+                raise
             projects.add_warning(project, "autofit_unavailable", f"Couldn't shorten long lines automatically: {exc}")
             ctx.db.commit()
             break

@@ -152,6 +152,8 @@ _loop: asyncio.AbstractEventLoop | None = None
 _worker: asyncio.Task | None = None
 _cancel_requested: set[str] = set()
 _running_job_id: str | None = None
+# DubDuo #399: jobs whose models were unloaded for a relay LLM call and not yet admitted again.
+_gpu_lent: set[str] = set()
 
 
 def _now() -> datetime:
@@ -351,6 +353,59 @@ def _release_gpu_memory(job_id: str, models_unloaded: int) -> None:
     )
 
 
+def _gpu_module():
+    try:
+        from tools.training_studio_mvp import gpu_execution_v01
+    except ImportError:
+        raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
+    return gpu_execution_v01
+
+
+async def lend_gpu(job_id: str) -> None:
+    """DubDuo #399: free the GPU before a relay LLM call.
+
+    DubDuo's relay answers translate and shorten requests with an LLM on the same GPU, so
+    OmniVoice must not be resident while it runs (live run 424d750b: the LLM loaded beside
+    OmniVoice and the next take failed with GPU_CUDA_OOM). Every loaded model is unloaded and
+    the allocator cache released, as at the job's end. The job's next model use admits the
+    GPU again first (``reclaim_gpu``); the job keeps its window gate hold throughout. A sweep
+    that fails is GPU_UNAVAILABLE and the relay is not asked.
+    """
+    from ...backends import unload_all_loaded_models
+
+    try:
+        unloaded = await _finish_thread_call(unload_all_loaded_models)
+        await _finish_thread_call(partial(_release_gpu_memory, job_id, len(unloaded)))
+    except Exception:
+        logger.error("dubduo_gpu_lend_failed job_id=%s", job_id)
+        raise StageError("GPU_UNAVAILABLE", code="GPU_UNAVAILABLE") from None
+    _gpu_lent.add(job_id)
+    logger.info("dubduo_gpu_lend job_id=%s models_unloaded=%d", job_id, len(unloaded))
+
+
+async def reclaim_gpu(job_id: str) -> None:
+    """Before a model loads again after ``lend_gpu``: wait for OmniVoice's free VRAM, as at the
+    job's start. A GPU that does not come back fails the stage with the admission's code
+    (GPU_VRAM_WAIT_EXHAUSTED), never with a CUDA OOM. Nothing to do when the GPU was not lent.
+    """
+    if job_id not in _gpu_lent:
+        return
+    gpu = _gpu_module()
+
+    def wait():
+        with gpu.admission(minimum_free_mib=OMNIVOICE_MINIMUM_FREE_MIB):
+            pass
+
+    try:
+        await _finish_thread_call(wait)
+    except gpu.GPUFailure as exc:
+        if job_id in _cancel_requested:
+            raise JobCancelled() from None
+        raise StageError(exc.code, code=exc.code) from None
+    _gpu_lent.discard(job_id)
+    logger.info("dubduo_gpu_reclaim job_id=%s", job_id)
+
+
 @asynccontextmanager
 async def _dubduo_gpu_job(job_id: str, *, cleanup_only: bool = False):
     try:
@@ -478,6 +533,7 @@ async def _run_job(job_id: str) -> None:
             _publish(job)
     finally:
         _cancel_requested.discard(job_id)
+        _gpu_lent.discard(job_id)
         _running_job_id = None
         db.close()
 
