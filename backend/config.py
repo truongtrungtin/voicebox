@@ -18,6 +18,16 @@ if _custom_models_dir:
     os.environ["HF_HUB_CACHE"] = _custom_models_dir
     logger.info("Model download path set to: %s", _custom_models_dir)
 
+# DubDuo (GH #391): DubDuo and Voicebox share one model library. When DUBDUO_MODEL_ROOT names
+# it, its hub folder is this server's Hugging Face cache, ahead of VOICEBOX_MODELS_DIR, so a
+# model either side downloads is there for both.
+_dubduo_model_root = os.environ.get("DUBDUO_MODEL_ROOT")
+if _dubduo_model_root:
+    if not os.path.isabs(_dubduo_model_root):
+        raise ValueError("MODEL_ROOT_INVALID: DUBDUO_MODEL_ROOT must be an absolute path")
+    os.environ["HF_HUB_CACHE"] = os.path.join(os.path.normpath(_dubduo_model_root), "hub")
+    logger.info("Model library (shared with DubDuo): %s", os.environ["HF_HUB_CACHE"])
+
 # Default data directory (used in development)
 _data_dir = Path("data").resolve()
 

@@ -54,6 +54,22 @@ DUBDUO_MODEL_REVISION = "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1"
 
 
 def _dubduo_model_snapshot() -> Path | None:
+    """The pinned snapshot when DubDuo counts OmniVoice as installed (GH #391): both pipelines
+    apply DubDuo's rule to the one shared library, so they never disagree."""
+    from huggingface_hub import constants
+
+    try:
+        from tools.training_studio_mvp import model_library_v1 as library
+    except ImportError:
+        library = None
+    if library is not None:
+        model = library.OMNIVOICE
+        if (model.repo_id, model.revision) == (OMNIVOICE_HF_REPO, DUBDUO_MODEL_REVISION):
+            return library.installed(model, legacy_hub=Path(constants.HF_HUB_CACHE))
+    return _hf_cache_snapshot()
+
+
+def _hf_cache_snapshot() -> Path | None:
     from huggingface_hub import try_to_load_from_cache
 
     weights = try_to_load_from_cache(OMNIVOICE_HF_REPO, "model.safetensors", revision=DUBDUO_MODEL_REVISION)
